@@ -189,6 +189,71 @@ The tiny go Badge board have the ability to drive a SPI TFT display of 50 pins w
 
 - **DESIGN NOTE (Interface):** IM3-1, IM2=1, IM1=1, IM0-0 4wire 8-bit data Serial Interface => SCL, SDI, DCX, SDO, CSX.
 - **DESIGN NOTE (Backlight):** Backlight PWM Channel 6A GPIO 12. On default ON.
-- **DESIGN NOTE (TE):** RPI GPIO9 TE without use.
+- **DESIGN NOTE (TE):** RPI GPIO9 TE without use. *(Datasheet wording; the trace is connected and works, see "Measured Display Behavior" below.)*
 - **Control Pins:** RST GPIO 21, GP20= DC, GP17 = CS, GP18 SPICLK, GP19 SPIOTX, GP16SPIORX.
 - **U7:** Resistive Touch Controller NS2009 (Footprint on design, but not mounted).
+
+---
+
+## Measured Display Behavior (not in the databrief)
+
+Measured on a v1.2 badge with TinyGo 0.44.0 (December 2026), using the
+programs in `examples/displayprobe` and `examples/tearprobe`.
+
+### SPI clock
+
+- TinyGo 0.44 runs the RP2040 at **200 MHz**, and `clk_peri` = `clk_sys`. The
+  PL022 divider is `prescale (even, >= 2) x (SCR + 1)`, and TinyGo refuses
+  rates above 66.5 MHz, so the achievable rates are 200/4 = **50 MHz**,
+  200/6 = 33.3 MHz, 200/8 = 25 MHz, ... Requesting 62.5 MHz yields 50 MHz.
+  The historical `Frequency: 8000000` actually runs at 7.69 MHz.
+- SPI **mode 0** inserts a ~1.5 clock gap between bytes (the PL022 pulses SS
+  between frames when CPHA = 0). **Mode 3** streams back to back and the
+  ST7789 accepts it.
+- Time to push a 240x240 RGB565 area (115,200 bytes):
+
+| SPI setting        | Time     |
+| ------------------ | -------- |
+| 7.69 MHz, mode 0   | 143 ms   |
+| 20 MHz, mode 0     | 55 ms    |
+| 50 MHz, mode 0     | 22.1 ms  |
+| 50 MHz, mode 3     | 18.6 ms  |
+
+  Splitting the transfer into 30 separate 8x240 windows adds only ~0.2 ms.
+- Reads from the display (MISO on GPIO16) only work at about 6 MHz or less;
+  at 50 MHz they return zeros. Lower the rate with `SPI0.SetBaudRate` around
+  reads. In this serial mode, read responses are preceded by one dummy *bit*,
+  so the bytes come back shifted right by one bit (RDDID reads `42 c2 a9`,
+  i.e. ID `85 85 52`).
+
+### Tearing effect (TE) on GPIO9
+
+- The TE pin **is wired** to GPIO9. With TE off it is driven low.
+- After `TEON` (0x35, parameter 0x00 = V-blank only) it pulses at the frame
+  rate: 60 Hz, period 16.55 ms, high for 770 us (the porch lines).
+- `TESCAN` (0x44, 2-byte line number) moves the pulse to any gate line;
+  `GSCAN` (0x45) read right after the rising edge returns line + 8.
+- `GSCAN` values run from 1 to ~329 (320 lines + porch), one count per line.
+
+### Refresh direction and tear-free updates
+
+- The panel is natively 240x320 portrait and refreshes along its 320-line
+  axis. In the `ROTATION_270` landscape orientation used by the firmware this
+  is the **X axis, from right to left**: gate line 0 is landscape x = 319, so
+  the 240 px board area on the left (x = 0..239) spans gate lines 80..319.
+- Because the refresh runs across X, sending full-width rows top to bottom
+  always crosses the scan and tears. To update an area without tearing:
+  1. `TEON` 0x00, then `TESCAN` set to the first gate line of the area
+     (80 for x = 239).
+  2. Wait for a rising edge on GPIO9.
+  3. Send the area as narrow vertical strips (e.g. 8x240) from right to left.
+
+  The panel scans ~20 lines/ms while 50 MHz SPI writes ~13 lines/ms, so the
+  scan never catches the writes; as long as the transfer finishes in under
+  ~2 frames, each refresh shows either the old or the new image, never a mix.
+  A full 240x240 redraw done this way runs at a steady **30 fps** (every other
+  refresh), verified visually with a bouncing tile. The same loop with strips
+  sent left to right, or with unsynchronized row strips, shows visible tears.
+- Rendering the strips by copying pre-built RGB565 big-endian rows (rather
+  than per-pixel `SetPixel`/`color.RGBA` conversion) cut CPU time per
+  240x240 frame from ~9 ms to ~5 ms.
